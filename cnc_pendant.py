@@ -166,6 +166,9 @@ class PendantState:
         self.power_feed_mode = False
         self.power_feed_rate = 15  # initial feed rate for power feed; good for aluminum.  Steel would be ~5, wood  20-24
 
+        self.error = False
+        self.error_msg = ""
+        
         
     def update_axis(self, axis):
         with self.lock:
@@ -304,14 +307,11 @@ class PendantState:
                 
         # Then check to make sure we haven't exceeded any soft limits.
         # Note that the initialized value of 0.000 for all of these
-        # limits will be treated as false by Python in the if
-        # conditions below.  In other words, we are hoping that the
-        # soft limits never happen to occur at 0.000 in the machine's
-        # absolute coordinates.  Also as a consequence, we can't set the
-        # soft limits until and unless the hard limit switches are
-        # tripped.
+        # limits will be treated as false by Python in the 'if'
+        # conditions below.  That's how we tell that the soft limits
+        # were not set at all.
         allowed = True
-        reason = "Unknown reason for rejecting motion"
+        reason = "Unknown reason"
         if self.current_axis == 'X':
             if direction == DIRECTION_POSITIVE:
                 if self.soft_limit_positive_x and self.x + proposed_movement > self.soft_limit_positive_x:
@@ -339,12 +339,18 @@ class PendantState:
                 if self.soft_limit_negative_z and self.z - proposed_movement < self.soft_limit_negative_z:
                     allowed = False
                     reason = f"Z movement {proposed_movement} goes below {self.soft_limit_negative_z}"
+        else:
+            # No valid axis selected on the rotary switch
+            allowed = False
+            reason = "Invalid axis"
+            state.signal_error(reason)
 
         if allowed:
             # We've passed all the tests, so we must allow the movement
-            # This also means we must be out of reset.
+            # This also means we must be out of reset and out of error.
             self.in_reset = False
             self.at_axis_limit = ""
+            self.clear_error()
             return True
         else:
             print(f"Movement rejected: {reason}")
@@ -381,6 +387,16 @@ class PendantState:
             return True
 
         return False
+
+    def signal_error(self, msg = ""):
+        self.error = True
+        if msg:
+            self.error_msg = msg
+
+    def clear_error(self):
+        self.error = False
+        self.error_msg = ""
+        
         
 # Initialize global state instance
 state = PendantState()
@@ -547,7 +563,6 @@ class SerialInterface:
     def poll_servos(self):
         """Send the 0x02 polling command, and format the return values"""
         coordinates = []
-        axis_labels = ['X', 'Y', 'Z']
         
         if self.ser and self.ser.is_open:
             self.ser.reset_input_buffer()
@@ -817,7 +832,7 @@ def main():
         
     # Initialize input rotational hardware interfaces
     mpg_encoder = QuadratureDecoder(pi, PIN_MPG_A, PIN_MPG_B)
-    spindle_encoder = QuadratureDecoder(pi, PIN_SPINDLE_DUTYB, PIN_SPINDLE_DUTYA)  # backward because wired backwards
+    spindle_encoder = QuadratureDecoder(pi, PIN_SPINDLE_DUTYB, PIN_SPINDLE_DUTYA)  # backward because it was wired backwards in my pendant
     power_feed_rate_encoder = QuadratureDecoder(pi, PIN_FEED_RATE_A, PIN_FEED_RATE_B)
     
     mpg_count = 0
@@ -882,7 +897,7 @@ def main():
             if sw_x: state.update_axis('X')
             elif sw_y: state.update_axis('Y')
             elif sw_z: state.update_axis('Z')
-            
+            else: state.update_axis('A')
 
             # 3. Re-evaluate Functional Modification Controls
             state.update_turbo(btn_turbo)
@@ -899,6 +914,7 @@ def main():
                 reset_result = serial_comm.send_motor_reset()
                 if "All" in reset_result:
                     state.set_estop(False)
+                    state.clear_error()
                     state.power_feed_mode = False   # hitting reset also clears power feed mode
                     state.power_feed_low_limit = 0.000
                     state.power_feed_high_limit = 0.000
@@ -906,6 +922,7 @@ def main():
                     pi.write(PIN_POWER_FEED_HIGH_LIGHT, 0)
 
             if state.estop == True:
+                state.signal_error("E-STOP")
                 pi.write(PIN_RESET_LIGHT, 1)
             else:
                 pi.write(PIN_RESET_LIGHT, 0)
@@ -978,8 +995,11 @@ def main():
             # 6b. Send any accumulated spindle rotary steps
             spindle_duty_count = spindle_encoder.get_count() >> 1  # the encoder double counts clicks, so divide by 2
             current_spindle = spindle_duty_count - last_spindle_duty_count
-            spindle_delta = current_spindle * 5
             
+            spindle_delta = current_spindle  # normally, each click of the spindle dial changes the duty cycle by 1%, or 50 RPM
+            if state.turbo_active:
+                spindle_delta = current_spindle * 5  # if turbo on, each click of the dial changes the duty cycle by 5%
+               
             if current_spindle != 0:
                 state.change_spindle_duty(spindle_delta)
                 spindle_change_needed = True
@@ -1118,10 +1138,10 @@ def main():
             if state.power_feed_mode:
                 line_1 = f"{state.power_feed_low_limit * multiplier:.2f} - {state.power_feed_high_limit * multiplier:.2f}"
                 length = len(line_1)
-                line_end = length - 16
+                line_end = length - 19
                 if line_end >= 1:
                     line_1 += " " * line_end
-                line_1 += "FEED"
+                line_1 += "F"
             else:
                 if state.current_axis == 'X':
                     line_1 = f">X: {x_pos:+.3f} {state.units}"
@@ -1154,8 +1174,8 @@ def main():
             if state.is_limit_set('Z'):
                 line_3 += " LIMIT"
 
-            if state.estop:
-                line_4 = "E-STOP"
+            if state.error:
+                line_4 = state.error_msg
             else:
                 # Spindle is 0 - 5000 RPM, so we multiply by 50 from duty cycle percentage
                 spindle_status = "ON " if state.spindle_on else "OFF"
